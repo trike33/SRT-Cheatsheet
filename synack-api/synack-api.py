@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Submit a vulnerability to the Synack Researcher API.
+"""Synack Red Team CLI: submit vulnerabilities and read submission analytics.
 
-Implements https://docs.synack.com/platform/vulnerabilities/submit-a-vulnerability
-(POST /v1/vulnerabilities, POST /v1/attachments).
+Two unrelated Synack APIs live under one command, each with its own token:
 
-Requests must originate from a LaunchPoint+ workspace, so this script only
-works when run from inside one.
+  submit, upload     the official, documented vulnerability-submission API
+                      (https://docs.synack.com/platform/vulnerabilities/submit-a-vulnerability).
+                      Needs a portal-generated API token (Researcher Portal ->
+                      Profile -> API -> Tokens), via --token or $SYNACK_API_TOKEN.
+                      Requests must originate from a LaunchPoint+ workspace.
+
+  categories, summary the internal, undocumented analytics endpoints the
+                      researcher portal's web UI itself uses. Needs the
+                      session access token a normal Duo login gets you (e.g.
+                      https://github.com/dinosn/synackDUO's synconnect_cli.py,
+                      which writes it to /tmp/synacktoken by default), via
+                      --token, --token-file or $SYNACK_SESSION_TOKEN.
+
+See README.md for details and example_vulnerability.json for the submit
+payload format.
 
 Usage:
-    export SYNACK_API_TOKEN=...         # Researcher Portal -> Profile -> API -> Tokens
+    export SYNACK_API_TOKEN=...
+    ./synack-api.py submit --data vulnerability.json [--dry-run]
+    ./synack-api.py upload --file screenshot.png
 
-    # Validate + submit a vulnerability described in a JSON file
-    ./submit_vulnerability.py submit --data vulnerability.json
-
-    # Preview the resolved payload (attachments uploaded/encoded) without submitting
-    ./submit_vulnerability.py submit --data vulnerability.json --dry-run
-
-    # Upload a single evidence file and print its id/secureHash
-    ./submit_vulnerability.py upload --file screenshot.png
-
-See example_vulnerability.json for the input format.
+    ./synack-api.py categories --listing-id k3v9x2mq7d [--status rejected]
+    ./synack-api.py summary --listing-id k3v9x2mq7d [--hours-ago 72]
 """
 import argparse
 import base64
@@ -32,8 +38,10 @@ from pathlib import Path
 
 import requests
 
-COMMERCIAL_BASE_URL = "https://platform.synack.com/api"
-FEDRAMP_BASE_URL = "https://platform.synack.us/api"
+# --- submit / upload: official Researcher API -------------------------------
+
+VULN_COMMERCIAL_BASE_URL = "https://platform.synack.com/api"
+VULN_FEDRAMP_BASE_URL = "https://platform.synack.us/api"
 
 INLINE_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
 CVSS_VECTOR_PATTERN = re.compile(r"^CVSS:(3\.[01]|4\.0)/")
@@ -49,7 +57,7 @@ REQUIRED_VULNERABILITY_FIELDS = [
 ]
 
 
-class SynackAPIError(Exception):
+class VulnerabilityAPIError(Exception):
     def __init__(self, status_code, problem):
         self.status_code = status_code
         self.problem = problem
@@ -62,8 +70,8 @@ class SynackAPIError(Exception):
         super().__init__(f"HTTP {status_code} - {detail}")
 
 
-class SynackClient:
-    def __init__(self, token, base_url=COMMERCIAL_BASE_URL, timeout=60):
+class VulnerabilityClient:
+    def __init__(self, token, base_url=VULN_COMMERCIAL_BASE_URL, timeout=60):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
@@ -78,7 +86,7 @@ class SynackClient:
                 problem = resp.json()
             except ValueError:
                 problem = {"title": resp.reason, "detail": resp.text[:500]}
-            raise SynackAPIError(resp.status_code, problem)
+            raise VulnerabilityAPIError(resp.status_code, problem)
         return resp.json() if resp.content else {}
 
     def upload_attachment(self, file_path):
@@ -170,7 +178,7 @@ def load_vulnerability(data_path):
         return json.load(fh)
 
 
-def resolve_token(args):
+def resolve_vuln_token(args):
     token = args.token or os.environ.get("SYNACK_API_TOKEN")
     if not token:
         sys.exit(
@@ -180,13 +188,13 @@ def resolve_token(args):
     return token
 
 
-def resolve_base_url(args):
-    return FEDRAMP_BASE_URL if args.fedramp else COMMERCIAL_BASE_URL
+def resolve_vuln_base_url(args):
+    return VULN_FEDRAMP_BASE_URL if args.fedramp else VULN_COMMERCIAL_BASE_URL
 
 
 def cmd_submit(args):
     vulnerability = load_vulnerability(args.data)
-    client = SynackClient(resolve_token(args), resolve_base_url(args))
+    client = VulnerabilityClient(resolve_vuln_token(args), resolve_vuln_base_url(args))
 
     vulnerability = resolve_attachments(client, vulnerability)
     validate_vulnerability(vulnerability)
@@ -200,21 +208,84 @@ def cmd_submit(args):
 
 
 def cmd_upload(args):
-    client = SynackClient(resolve_token(args), resolve_base_url(args))
+    client = VulnerabilityClient(resolve_vuln_token(args), resolve_vuln_base_url(args))
     attachment = client.upload_attachment(args.file)
     print(json.dumps(attachment, indent=2))
 
 
+# --- categories / summary: internal analytics endpoints ---------------------
+
+ANALYTICS_BASE_URL = "https://platform.synack.com/api"
+DEFAULT_TOKEN_FILE = "/tmp/synacktoken"
+VALID_STATUSES = ("accepted", "rejected", "in_queue")
+
+
+class AnalyticsAPIError(Exception):
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self.body = body
+        detail = body if isinstance(body, str) else json.dumps(body)
+        super().__init__(f"HTTP {status_code} - {detail}")
+
+
+def resolve_analytics_token(args):
+    if args.token:
+        return args.token
+    env_token = os.environ.get("SYNACK_SESSION_TOKEN")
+    if env_token:
+        return env_token
+    token_file = args.token_file or DEFAULT_TOKEN_FILE
+    try:
+        with open(token_file, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except FileNotFoundError:
+        sys.exit(
+            f"error: no token found. Run synconnect_cli.py first (writes to "
+            f"{token_file}), or pass --token / --token-file / set "
+            f"SYNACK_SESSION_TOKEN."
+        )
+    if not token:
+        sys.exit(f"error: {token_file} is empty; re-run synconnect_cli.py")
+    return token
+
+
+def analytics_request(token, path, query):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    resp = requests.get(f"{ANALYTICS_BASE_URL}/{path}", headers=headers, params=query, timeout=30)
+    if resp.status_code == 401:
+        raise AnalyticsAPIError(
+            401, "token missing/expired - re-run synconnect_cli.py for a new one"
+        )
+    if resp.status_code >= 400:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = resp.text[:500]
+        raise AnalyticsAPIError(resp.status_code, body)
+    return resp.json()
+
+
+def cmd_categories(args):
+    token = resolve_analytics_token(args)
+    query = {"listing_id": args.listing_id, "status": args.status}
+    data = analytics_request(token, "listing_analytics/categories", query)
+    print(json.dumps(data.get("value", data), indent=2))
+
+
+def cmd_summary(args):
+    token = resolve_analytics_token(args)
+    query = {"listing_id": args.listing_id}
+    if args.hours_ago:
+        query["period"] = f"{args.hours_ago}h"
+    data = analytics_request(token, "listing_analytics/submissions", query)
+    print(json.dumps(data.get("value", data), indent=2))
+
+
+# --- CLI ---------------------------------------------------------------------
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--token", help="API bearer token (default: $SYNACK_API_TOKEN)"
-    )
-    parser.add_argument(
-        "--fedramp",
-        action="store_true",
-        help="use the FedRAMP (Medium) API (platform.synack.us) instead of commercial",
-    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     submit = subparsers.add_parser(
@@ -222,6 +293,14 @@ def build_parser():
     )
     submit.add_argument(
         "--data", required=True, help="path to a JSON file matching NewVulnerability"
+    )
+    submit.add_argument(
+        "--token", help="API bearer token (default: $SYNACK_API_TOKEN)"
+    )
+    submit.add_argument(
+        "--fedramp",
+        action="store_true",
+        help="use the FedRAMP (Medium) API (platform.synack.us) instead of commercial",
     )
     submit.add_argument(
         "--dry-run",
@@ -234,7 +313,43 @@ def build_parser():
         "upload", help="upload one evidence file and print its id/secureHash"
     )
     upload.add_argument("--file", required=True, help="path to the file to upload")
+    upload.add_argument(
+        "--token", help="API bearer token (default: $SYNACK_API_TOKEN)"
+    )
+    upload.add_argument(
+        "--fedramp",
+        action="store_true",
+        help="use the FedRAMP (Medium) API (platform.synack.us) instead of commercial",
+    )
     upload.set_defaults(func=cmd_upload)
+
+    categories = subparsers.add_parser(
+        "categories", help="per-category submission counts for a target"
+    )
+    categories.add_argument("--listing-id", required=True, help="target slug")
+    categories.add_argument("--status", choices=VALID_STATUSES, default="accepted")
+    categories.add_argument(
+        "--token", help="session access token (overrides --token-file/$SYNACK_SESSION_TOKEN)"
+    )
+    categories.add_argument(
+        "--token-file", help=f"file to read the token from (default: {DEFAULT_TOKEN_FILE})"
+    )
+    categories.set_defaults(func=cmd_categories)
+
+    summary = subparsers.add_parser(
+        "summary", help="overall submission summary for a target"
+    )
+    summary.add_argument("--listing-id", required=True, help="target slug")
+    summary.add_argument(
+        "--hours-ago", type=int, help="limit the summary to the last N hours"
+    )
+    summary.add_argument(
+        "--token", help="session access token (overrides --token-file/$SYNACK_SESSION_TOKEN)"
+    )
+    summary.add_argument(
+        "--token-file", help=f"file to read the token from (default: {DEFAULT_TOKEN_FILE})"
+    )
+    summary.set_defaults(func=cmd_summary)
 
     return parser
 
@@ -244,7 +359,7 @@ def main():
     args = parser.parse_args()
     try:
         args.func(args)
-    except SynackAPIError as exc:
+    except (VulnerabilityAPIError, AnalyticsAPIError) as exc:
         sys.exit(f"error: {exc}")
     except (ValueError, FileNotFoundError, KeyError) as exc:
         sys.exit(f"error: {exc}")
