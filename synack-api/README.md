@@ -106,6 +106,24 @@ Add `--fedramp` to hit `platform.synack.us` instead of the commercial
 
 ### Attachments
 
+Attachments are uploaded first and referenced second; there is no separate
+"link" call. The flow is two API calls, in this order:
+
+1. **Upload** each evidence file: `POST /v1/attachments` (multipart, up to
+   300 MB) returns an `id` and `secureHash`.
+2. **Submit** the vulnerability: `POST /v1/vulnerabilities` carries those
+   `{id, secureHash}` pairs in `validationSteps[].attachments`. That reference
+   is what ties the file to the submission, and at least one step must have one.
+
+`submit` does both for you: every `{"path": ...}` entry is uploaded (step 1)
+and swapped for its `{id, secureHash}` before the payload is validated and
+posted (step 2). `--dry-run` skips step 2 but still performs the uploads, so a
+dry run can leave unreferenced attachments on Synack. Accepted types: images
+(.png .jpg .jpeg .tif .tiff), video (.mp4 .m4v .mov .webm .mpg .mpeg .avi),
+documents (.pdf .docx .xls .xlsx .ppt), text (.txt .csv .html .htm) and
+archives (.zip .tar); the extension must match the content. The script does
+not pre-check type or size, the API rejects bad files.
+
 Each item in a `validationSteps[].attachments` array can be:
 
 - `{"path": "evidence/shot.png"}` — the script uploads the file via
