@@ -1,16 +1,27 @@
 # synack-api
 
-A Python script for submitting vulnerabilities through the Synack Researcher
-API, per [the official docs](https://docs.synack.com/platform/vulnerabilities/submit-a-vulnerability).
+Two unrelated Python scripts against two different Synack APIs, with two
+different kinds of token — don't mix them up:
+
+| | [`submit_vulnerability.py`](submit_vulnerability.py) | [`vuln_analytics.py`](vuln_analytics.py) |
+|---|---|---|
+| API | [official, documented](https://docs.synack.com/platform/vulnerabilities/submit-a-vulnerability) | internal, undocumented (reverse-engineered) |
+| Token | portal-generated API token | browser session token from a Duo login |
+| Get the token | Researcher Portal -> Profile -> API -> Tokens | run [synackDUO](https://github.com/dinosn/synackDUO)'s `synconnect_cli.py`, which writes it to `/tmp/synacktoken` |
+| Env var | `SYNACK_API_TOKEN` | `SYNACK_SESSION_TOKEN` (or just leave the token in `/tmp/synacktoken`) |
+
+```bash
+pip install requests
+```
+
+## Submitting a vulnerability
+
 Requests must originate from a LaunchPoint+ workspace — run this from inside
 one.
 
 ```bash
-pip install requests
 export SYNACK_API_TOKEN=...   # Researcher Portal -> Profile -> API -> Tokens
 ```
-
-## Usage
 
 Describe the vulnerability in a JSON file matching the API's `NewVulnerability`
 schema — see [`example_vulnerability.json`](example_vulnerability.json). Then:
@@ -59,3 +70,32 @@ submissions:
 The API returns `application/problem+json` on failure; the script surfaces
 `title`, `detail` and any `invalidParams` (field name + reason) in its error
 message.
+
+## Vulnerability-submission analytics
+
+Read a target's submission history — how many vulnerabilities you've had
+accepted/rejected/queued, broken down by category, or a time-windowed
+summary. This hits the same internal endpoints the researcher portal's web
+UI does (`/api/listing_analytics/categories` and `/api/listing_analytics/submissions`),
+not the official API above, so it needs a different token: the session
+access token a normal Duo login gets you, not a portal-generated API token.
+
+Run [synackDUO](https://github.com/dinosn/synackDUO)'s `synconnect_cli.py`
+first — by default it writes the token to `/tmp/synacktoken`, which is where
+this script reads it from unless you override it:
+
+```bash
+# token read from /tmp/synacktoken automatically
+./vuln_analytics.py categories --listing-id k3v9x2mq7d
+./vuln_analytics.py categories --listing-id k3v9x2mq7d --status rejected
+./vuln_analytics.py summary --listing-id k3v9x2mq7d --hours-ago 72
+
+# or point at/pass the token explicitly (global flags go before the subcommand)
+./vuln_analytics.py --token-file /tmp/synacktoken categories --listing-id k3v9x2mq7d
+SYNACK_SESSION_TOKEN=eyJ... ./vuln_analytics.py categories --listing-id k3v9x2mq7d
+```
+
+`--listing-id` is the target's slug (the same value as `listingId` in
+`submit_vulnerability.py`'s payload). `categories --status` is one of
+`accepted` (default), `rejected` or `in_queue`. A `401` means the token
+expired — re-run `synconnect_cli.py` for a fresh one.
