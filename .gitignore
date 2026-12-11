@@ -2,3 +2,5 @@
 gotools/srt
 gotools/cmd/srt/srt
 *.test
+__pycache__/
+*.pyc
