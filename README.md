@@ -44,6 +44,11 @@ Want `srt dork -search` to actually run queries, or `pipeline`'s
 `./config.sh` for a guided wizard through getting and setting those API keys —
 everything it configures is optional, `srt` works fully without any of it.
 
+[`claude-methodology/`](claude-methodology/) is the operating manual for
+Claude on Synack targets: reporting, evidence/screenshots, drafting the
+submit form with [`synack-gui/`](synack-gui/), [`synack-api/`](synack-api/)
+usage, and running `srt` scope-gated.
+
 [`legacy/`](legacy/) holds the original Python scripts the project started
 as, kept for reference only — unmaintained, fully superseded by `srt`.
 
