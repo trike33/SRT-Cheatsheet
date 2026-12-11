@@ -55,9 +55,26 @@ import urllib.parse
 from pathlib import Path
 
 import requests
+import urllib3
 from Crypto.Hash import SHA512
 from Crypto.PublicKey import RSA
 from Crypto.Signature import pkcs1_15
+
+# TLS verification is OFF by default: Synack LaunchPoint intercepts TLS with its
+# own CA. Set SYNACK_VERIFY_TLS=1 to turn verification back on.
+TLS_VERIFY = os.environ.get("SYNACK_VERIFY_TLS", "").lower() in ("1", "true", "yes")
+if not TLS_VERIFY:
+    urllib3.disable_warnings()
+_orig_session_request = requests.Session.request
+
+
+def _session_request(self, *args, **kwargs):
+    if kwargs.get("verify") is None:
+        kwargs["verify"] = TLS_VERIFY
+    return _orig_session_request(self, *args, **kwargs)
+
+
+requests.Session.request = _session_request
 
 # --- submit / upload: official Researcher API -------------------------------
 
@@ -828,17 +845,29 @@ def login(email_address, password, device=None, primary_pkey=None,
     return access_token
 
 
+def _saved_credentials():
+    """Read KEY=VALUE lines from ~/.synack-api/credentials (SYNACK_EMAIL / SYNACK_PASSWORD)."""
+    path = DEFAULT_STATE_DIR / "credentials"
+    creds = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, _, value = line.partition("=")
+                creds[key.strip()] = value.strip()
+    return creds
+
+
 def resolve_email(args):
     if args.email:
         return args.email
-    env_email = os.environ.get("SYNACK_EMAIL")
+    env_email = os.environ.get("SYNACK_EMAIL") or _saved_credentials().get("SYNACK_EMAIL")
     if env_email:
         return env_email
     return input("Synack email: ")
 
 
 def resolve_password(args):
-    env_password = os.environ.get("SYNACK_PASSWORD")
+    env_password = os.environ.get("SYNACK_PASSWORD") or _saved_credentials().get("SYNACK_PASSWORD")
     if env_password:
         return env_password
     return getpass.getpass("Synack password: ")
